@@ -1,6 +1,9 @@
 import asyncio
 import logging
 import os
+
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import CommandStart
 from aiohttp import web
 
 logging.basicConfig(
@@ -13,8 +16,12 @@ if not BOT_TOKEN:
     logging.critical("Ошибка: Переменная окружения BOT_TOKEN не найдена!")
     exit(1)
 
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
 
-async def cmd_start(message):
+
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
     """Обработчик команды /start."""
     await message.answer(
         f"Привет, {message.from_user.full_name}! "
@@ -22,37 +29,21 @@ async def cmd_start(message):
     )
 
 
-async def echo_handler(message):
+@dp.message(F.text)
+async def echo_handler(message: types.Message):
     """Обработчик текстовых сообщений."""
     await message.answer(f"Вы написали: {message.text}")
 
 
 async def handle_webhook(request: web.Request):
     """Обработчик вебхука для PythonAnywhere."""
-    from aiogram import types
-    update = types.Update.parse_raw(await request.text())
-    
-    from aiogram import Dispatcher
-    dp = Dispatcher()
-    await dp.feed_update(None, update)
+    update = types.Update.model_validate_json(await request.text())
+    await dp.feed_update(bot, update)
     return web.Response(status=200)
 
 
 async def main():
     """Точка входа в приложение."""
-    from aiogram import Bot, Dispatcher, F, types, filters
-
-    bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher()
-
-    @dp.message(filters.CommandStart())
-    async def _cmd_start(message: types.Message):
-        await cmd_start(message)
-
-    @dp.message(F.text)
-    async def _echo_handler(message: types.Message):
-        await echo_handler(message)
-
     webhook_url = os.environ.get("WEBHOOK_URL")
     if webhook_url:
         await bot.set_webhook(webhook_url)
@@ -74,4 +65,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
