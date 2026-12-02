@@ -40,12 +40,12 @@ async def handle_webhook(request: web.Request):
 
 async def main():
     """Точка входа в приложение."""
-    from aiogram import Bot, Dispatcher, F, types
+    from aiogram import Bot, Dispatcher, F, types, filters
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
 
-    @dp.message(CommandStart())
+    @dp.message(filters.CommandStart())
     async def _cmd_start(message: types.Message):
         await cmd_start(message)
 
@@ -74,3 +74,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
