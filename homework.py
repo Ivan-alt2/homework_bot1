@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from aiohttp import web
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,7 +27,7 @@ async def echo_handler(message):
     await message.answer(f"Вы написали: {message.text}")
 
 
-async def handle_webhook(request):
+async def handle_webhook(request: web.Request):
     """Обработчик вебхука для тестов/развертывания."""
     from aiogram import types
     update = types.Update.parse_raw(await request.text())
@@ -40,7 +41,6 @@ async def handle_webhook(request):
 async def main():
     """Точка входа. Импорты вынесены сюда, чтобы файл быстро загружался."""
     from aiogram import Bot, Dispatcher, F, types, filters
-    from aiohttp import web
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
