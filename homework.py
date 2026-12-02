@@ -1,3 +1,5 @@
+"""Бот присылает в Telegram уведомления о смене статуса домашки в Практикуме."""
+
 import logging
 import os
 import sys
@@ -17,29 +19,31 @@ PRACTICUM_TOKEN = os.getenv('PRACTICUM_TOKEN')
 TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 
-HEADERS = {'Authorization': f'OAuth {PRACTICUM_TOKEN}'}
+REQUEST_URL = 'https://practicum.yandex.ru/api/user_api/homework_statuses/'
+AUTH_HEADER = {'Authorization': f'OAuth {PRACTICUM_TOKEN}'}
+REQUEST_TIMEOUT = 10
+POLL_INTERVAL = 600  # пауза между опросами API, секунд
 
-RETRY_PERIOD = 600
-ENDPOINT = 'https://practicum.yandex.ru/api/user_api/homework_statuses/'
-
-HOMEWORK_VERDICTS = {
+VERDICTS = {
     'approved': 'Работа проверена: ревьюеру всё понравилось. Ура!',
     'reviewing': 'Работа взята на проверку ревьюером.',
     'rejected': 'Работа проверена: у ревьюера есть замечания.',
 }
 
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(funcName)s - %(message)s'
 
-def configure_logging():
-    """Настройка логирования согласно требованиям задания."""
+
+def setup_logging():
+    """Выводит логи в консоль и дублирует их в ротирующийся файл."""
     logging.basicConfig(
         level=logging.DEBUG,
-        format='%(asctime)s [%(levelname)s] %(message)s',
+        format=LOG_FORMAT,
         handlers=[
             logging.StreamHandler(sys.stdout),
             RotatingFileHandler(
-                filename='program.log',
+                'program.log',
                 mode='w',
-                maxBytes=5000000,
+                maxBytes=5_000_000,
                 backupCount=5,
                 encoding='utf-8',
             ),
@@ -47,135 +51,136 @@ def configure_logging():
     )
 
 
-def check_tokens():
-    """Проверяет наличие и корректность токенов и идентификаторов."""
-    tokens = {
+def is_environment_ready():
+    """Возвращает True, если все обязательные переменные окружения заданы."""
+    required = {
         'PRACTICUM_TOKEN': PRACTICUM_TOKEN,
         'TELEGRAM_TOKEN': TELEGRAM_TOKEN,
         'TELEGRAM_CHAT_ID': TELEGRAM_CHAT_ID,
     }
-    missing = [
-        name for name, val in tokens.items()
-        if not val or (isinstance(val, str) and not val.strip())
+    absent = [
+        key
+        for key, value in required.items()
+        if value is None or not str(value).strip()
     ]
-    if missing:
+    if absent:
         logging.critical(
-            'Отсутствуют обязательные переменные окружения: %s',
-            ', '.join(missing),
+            'Не заданы переменные окружения: %s. Работа остановлена.',
+            ', '.join(absent),
         )
-        return False
-    return True
+    return not absent
 
 
-def get_api_answer(current_timestamp):
-    """Делает запрос к API Практикума и возвращает распарсенный JSON."""
-    params = {'from_date': current_timestamp}
+def fetch_statuses(checkpoint):
+    """Запрашивает у API домашки, изменившиеся после момента checkpoint."""
     try:
-        response = requests.get(
-            ENDPOINT, headers=HEADERS, params=params, timeout=10
+        api_response = requests.get(
+            REQUEST_URL,
+            headers=AUTH_HEADER,
+            params={'from_date': checkpoint},
+            timeout=REQUEST_TIMEOUT,
         )
     except requests.RequestException as error:
         raise exceptions.RequestError(
-            f'Сбой при запросе к эндпоинту {ENDPOINT}: {error}'
+            f'Не удалось соединиться с {REQUEST_URL}: {error}'
         ) from error
 
-    if response.status_code != HTTPStatus.OK:
+    if api_response.status_code != HTTPStatus.OK:
         raise exceptions.RequestError(
-            f'Эндпоинт {ENDPOINT} недоступен. '
-            f'Код ответа API: {response.status_code}'
+            f'API вернул неожиданный статус: {api_response.status_code}'
         )
 
     try:
-        return response.json()
+        return api_response.json()
     except ValueError as error:
         raise exceptions.RequestError(
-            'Не удалось распарсить JSON ответа API'
+            f'Ответ API не удалось разобрать как JSON: {error}'
         ) from error
 
 
-def check_response(response):
-    """Проверяет структуру ответа API и возвращает список работ."""
-    if not isinstance(response, dict):
-        raise TypeError('Ответ API не соответствует ожидаемому типу <dict>')
+def extract_homeworks(payload):
+    """Достаёт из ответа API список работ и проверяет его структуру."""
+    if not isinstance(payload, dict):
+        raise TypeError('Ожидался словарь в ответе API, получено другое.')
 
-    if 'homeworks' not in response:
-        raise KeyError('В ответе API отсутствует ключ <homeworks>')
+    if 'homeworks' not in payload:
+        raise KeyError('В ответе API нет ключа homeworks.')
 
-    homeworks = response['homeworks']
-    if not isinstance(homeworks, list):
-        raise TypeError('Под ключом <homeworks> должен быть список <list>')
+    if not isinstance(payload['homeworks'], list):
+        raise TypeError('Значение homeworks должно быть списком.')
 
-    return homeworks
-
-
-def parse_status(homework):
-    """Возвращает сообщение об изменении статуса проверки работы."""
-    if 'homework_name' not in homework:
-        raise KeyError('В ответе API отсутствует ключ "homework_name"')
-    if 'status' not in homework:
-        raise KeyError('В ответе API отсутствует ключ "status"')
-
-    homework_name = homework['homework_name']
-    status = homework['status']
-
-    if status not in HOMEWORK_VERDICTS:
-        raise ValueError(f'Неизвестный статус: {status}')
-
-    verdict = HOMEWORK_VERDICTS[status]
-    return f'Изменился статус проверки работы "{homework_name}". {verdict}'
+    return payload['homeworks']
 
 
-def send_message(bot, message):
-    """Отправляет сообщение в Telegram."""
+def describe_homework(homework):
+    """Формирует текст уведомления по одной работе."""
+    for field in ('homework_name', 'status'):
+        if field not in homework:
+            raise KeyError(f'В карточке работы нет ключа {field}.')
+
+    title, state = homework['homework_name'], homework['status']
+    if state not in VERDICTS:
+        raise ValueError(f'Неизвестный статус работы: {state}')
+
+    return f'"{title}": {VERDICTS[state]}'
+
+
+def push_message(bot, text):
+    """Пытается отправить сообщение и сообщает, удалась ли попытка."""
     try:
-        bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=message)
-        logging.debug('Сообщение успешно отправлено в Telegram.')
-        return True
-    except Exception as error:
-        logging.error(f'Сбой при отправке сообщения в Telegram: {error}')
+        bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
+    except exceptions.BotError as error:
+        logging.error('Telegram не принял сообщение: %s', error)
         return False
+    logging.debug('Уведомление доставлено: %s', text)
+    return True
 
 
-def main():
-    """Основная функция запуска бота."""
-    if not check_tokens():
-        sys.exit('Программа принудительно остановлена')
-
-    bot = telebot.TeleBot(token=TELEGRAM_TOKEN)
-    current_timestamp = int(time.time())
-    last_error_message = ''
-
-    logging.info('Бот запущен. Начинаю опрос API каждые 10 минут.')
+def run_polling(bot):
+    """Бесконечный цикл: опрос API, разбор статусов, отправка уведомлений."""
+    checkpoint = int(time.time())
+    last_sent = ''
 
     while True:
         try:
-            response = get_api_answer(current_timestamp)
-            homeworks = check_response(response)
+            payload = fetch_statuses(checkpoint)
+            homeworks = extract_homeworks(payload)
 
-            if homeworks:
-                message = parse_status(homeworks[0])
-                if send_message(bot, message):
-                    current_timestamp = response.get(
-                        'current_date', current_timestamp
-                    )
-                    last_error_message = ''
+            if not homeworks:
+                logging.debug('Новых статусов пока нет.')
             else:
-                logging.debug('В ответе API нет новых статусов.')
-                current_timestamp = response.get(
-                    'current_date', current_timestamp
-                )
-                last_error_message = ''
+                push_message(bot, describe_homework(homeworks[0]))
 
-        except Exception as error:
-            message = f'Сбой в работе программы: {error}'
-            logging.error(message)
-            if message != last_error_message and send_message(bot, message):
-                last_error_message = message
+            checkpoint = payload.get('current_date', checkpoint)
+            last_sent = ''
 
-        finally:
-            time.sleep(RETRY_PERIOD)
+        except exceptions.BotError as error:
+            logging.error('Ошибка обращения к API: %s', error)
+        except (TypeError, KeyError, ValueError) as error:
+            logging.error('Некорректные данные от API: %s', error)
+        except Exception as error:  # страховка от непредвиденного сбоя
+            logging.exception('Незапланированная ошибка: %s', error)
+        else:
+            continue
+
+        alert = f'Сбой в работе программы: {error}'
+        if alert != last_sent and push_message(bot, alert):
+            last_sent = alert
+
+        time.sleep(POLL_INTERVAL)
+
+
+def main():
+    """Точка входа: проверка окружения, запуск бота и цикла опроса."""
+    if not is_environment_ready():
+        sys.exit('Завершение: отсутствуют обязательные переменные окружения.')
+
+    setup_logging()
+    logging.info('Бот запущен, интервал опроса — %s секунд.', POLL_INTERVAL)
+
+    bot = telebot.TeleBot(token=TELEGRAM_TOKEN, parse_mode=None)
+    run_polling(bot)
 
 
 if __name__ == '__main__':
-    configure_logging()
     main()
