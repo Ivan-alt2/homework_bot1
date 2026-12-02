@@ -31,7 +31,7 @@ async def handle_webhook(request: web.Request):
     """Обработчик вебхука для тестов/развертывания."""
     from aiogram import types
     update = types.Update.parse_raw(await request.text())
-    
+
     from aiogram import Dispatcher
     dp = Dispatcher()
     await dp.feed_update(None, update)
