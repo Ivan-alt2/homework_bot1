@@ -29,10 +29,10 @@ async def echo_handler(message):
 
 async def handle_webhook(request: web.Request):
     """Обработчик вебхука для PythonAnywhere."""
-    from aiogram import types  # Импорт внутри функции
+    from aiogram import types
     update = types.Update.parse_raw(await request.text())
     
-    from aiogram import Dispatcher  # Импорт внутри функции
+    from aiogram import Dispatcher
     dp = Dispatcher()
     await dp.feed_update(None, update)
     return web.Response(status=200)
@@ -40,8 +40,8 @@ async def handle_webhook(request: web.Request):
 
 async def main():
     """Точка входа в приложение."""
-    from aiogram import Bot, Dispatcher, F  # Импорт внутри функции
-    
+    from aiogram import Bot, Dispatcher, F, types
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
 
