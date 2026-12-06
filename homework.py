@@ -46,6 +46,7 @@ VERDICTS = [
 
 
 def log(msg: str) -> None:
+    """Пишет строку с временем в консоль и в файл bot.log."""
     line = time.strftime("[%d.%m %H:%M:%S] ") + msg
     print(line, flush=True)
     try:
@@ -56,6 +57,7 @@ def log(msg: str) -> None:
 
 
 def load_json(path: Path, default):
+    """Читает JSON-файл, а при ошибке возвращает значение по умолчанию."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -63,12 +65,14 @@ def load_json(path: Path, default):
 
 
 def save_json(path: Path, data) -> None:
+    """Сохраняет данные в JSON-файл с отступами и кириллицей как есть."""
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                     encoding="utf-8")
 
 
 def telegram_api(token: str, method: str, params: dict | None = None,
                  timeout: int = 30):
+    """Вызывает метод Bot API и возвращает разобранный JSON-ответ."""
     url = f"https://api.telegram.org/bot{token}/{method}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -78,6 +82,7 @@ def telegram_api(token: str, method: str, params: dict | None = None,
 
 
 def telegram_send(token: str, chat_id: int, text: str) -> None:
+    """Отправляет текст в чат chat_id через sendMessage."""
     telegram_api(token, "sendMessage", {
         "chat_id": chat_id,
         "text": text,
@@ -86,6 +91,7 @@ def telegram_send(token: str, chat_id: int, text: str) -> None:
 
 
 def decode_header_value(raw) -> str:
+    """Декодирует заголовок письма (Subject, From) в читаемый текст."""
     out = []
     for part, enc in decode_header(raw or ""):
         out.append(part.decode(enc or "utf-8", errors="replace")
@@ -94,6 +100,7 @@ def decode_header_value(raw) -> str:
 
 
 def mail_text(msg) -> str:
+    """Достаёт текст письма: чистый текст или очищенный HTML."""
     import html as html_lib
     chunks = []
     parts = msg.walk() if msg.is_multipart() else [msg]
@@ -119,11 +126,13 @@ def mail_text(msg) -> str:
 
 
 def fmt_date(msg) -> str:
+    """Возвращает дату письма из заголовка Date без скобок с зоной."""
     raw = msg.get("Date", "")
     return raw.split("(")[0].strip() if raw else ""
 
 
 def build_message(msg) -> str:
+    """Собирает текст уведомления для Telegram из одного письма."""
     verdict = ""
     low = mail_text(msg).lower()
     for key, label in VERDICTS:
@@ -181,7 +190,43 @@ def wait_for_start(cfg) -> int | None:
     return None
 
 
+def remember_old_letters(cfg, seen: set) -> None:
+    """При первом запуске отмечает все текущие письма как просмотренные."""
+    for uid_s, _ in check_mail(cfg, set()):
+        seen.add(uid_s)
+    save_json(STATE_PATH, {"seen": sorted(seen), "chat_id": None})
+    log(f"Первый запуск: отметил {len(seen)} писем как старые, "
+        "уведомления будут только за новые")
+
+
+def connect_to_chat(cfg, seen: set) -> int | None:
+    """Ждёт /start от пользователя и подключается к его чату."""
+    chat_id = wait_for_start(cfg)
+    if chat_id is None:
+        print("⏳ Открой чат с ботом в Telegram и нажми /start",
+              flush=True)
+        time.sleep(START_WAIT_SECONDS)
+        return None
+    save_json(STATE_PATH, {"seen": sorted(seen), "chat_id": chat_id})
+    telegram_send(cfg["token"], chat_id,
+                  "🔔 Бот включён. Буду присылать сообщения, "
+                  "когда Практикум проверит твою работу.")
+    log(f"Подключился к чату {chat_id}")
+    return chat_id
+
+
+def send_new_letters(cfg, seen: set, chat_id: int) -> None:
+    """Проверяет почту и отправляет новые письма в чат."""
+    for uid_s, text in check_mail(cfg, seen):
+        telegram_send(cfg["token"], chat_id, text)
+        seen.add(uid_s)
+        save_json(STATE_PATH, {"seen": sorted(seen), "chat_id": chat_id})
+        verdict = text.splitlines()[1] if len(text.splitlines()) > 1 else ""
+        log(f"отправил письмо {uid_s}: {verdict}")
+
+
 def main() -> int:
+    """Запускает цикл проверки почты и отправки уведомлений."""
     cfg = load_json(CONFIG_PATH, None)
     if not cfg or "token" not in cfg:
         print("Нет config.json с токеном рядом с bot.py")
@@ -202,38 +247,17 @@ def main() -> int:
     # первый запуск: старые письма не шлём, только запоминаем
     if not seen:
         try:
-            for uid_s, _ in check_mail(cfg, set()):
-                seen.add(uid_s)
-            save_json(STATE_PATH, {"seen": sorted(seen),
-                                   "chat_id": chat_id})
-            log(f"Первый запуск: отметил {len(seen)} писем как старые, "
-                "уведомления будут только за новые")
+            remember_old_letters(cfg, seen)
         except Exception as e:  # noqa: BLE001
             log(f"⚠ Почта пока не открылась: {e}")
 
     while True:
         if chat_id is None:
-            chat_id = wait_for_start(cfg)
+            chat_id = connect_to_chat(cfg, seen)
             if chat_id is None:
-                print("⏳ Открой чат с ботом в Telegram и нажми /start",
-                      flush=True)
-                time.sleep(START_WAIT_SECONDS)
                 continue
-            state = {"seen": sorted(seen), "chat_id": chat_id}
-            save_json(STATE_PATH, state)
-            telegram_send(cfg["token"], chat_id,
-                          "🔔 Бот включён. Буду присылать сообщения, "
-                          "когда Практикум проверит твою работу.")
-            log(f"Подключился к чату {chat_id}")
-
         try:
-            for uid_s, text in check_mail(cfg, seen):
-                telegram_send(cfg["token"], chat_id, text)
-                seen.add(uid_s)
-                save_json(STATE_PATH, {"seen": sorted(seen),
-                                       "chat_id": chat_id})
-                log(f"отправил письмо {uid_s}: "
-                    f"{text.splitlines()[1] if len(text.splitlines()) > 1 else ''}")
+            send_new_letters(cfg, seen, chat_id)
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
