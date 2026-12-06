@@ -1,186 +1,250 @@
-"""Бот присылает в Telegram уведомления о смене статуса домашки в Практикуме."""
+"""Бот «Статусы Практикума → Telegram».
 
-import logging
-import os
+Как работает:
+  1. раз в пару минут открывает почту по IMAP и смотрит новые письма
+     от Яндекс Практикума;
+  2. письмо с темой про проверку («Ваш проект проверен» и похожие)
+     превращает в короткое сообщение: принято или вернуть на доработку;
+  3. отправляет это сообщение в Telegram.
+
+Первый запуск: бот запоминает все старые письма и ничего не шлёт —
+уведомления приходят только за новые. Чтобы бот узнал, кому писать,
+нужно один раз нажать /start в чате с ботом.
+
+Настройки лежат в config.json рядом с этим файлом.
+"""
+import imaplib
+import json
+import email
+import re
 import sys
 import time
-from http import HTTPStatus
-from logging.handlers import RotatingFileHandler
+import urllib.parse
+import urllib.request
+from email.header import decode_header
+from pathlib import Path
 
-import requests
-import telebot
-from dotenv import load_dotenv
+FOLDER = Path(__file__).resolve().parent
+CONFIG_PATH = FOLDER / "config.json"
+STATE_PATH = FOLDER / "state.json"
+LOG_PATH = FOLDER / "bot.log"
 
-import exceptions
+POLL_SECONDS = 90          # как часто проверять почту
+START_WAIT_SECONDS = 10    # как часто спрашивать Telegram, пока нет /start
 
-load_dotenv()
+# тема письма, которая считается результатом проверки
+REVIEW_MARK = "провер"
 
-PRACTICUM_TOKEN = os.getenv('PRACTICUM_TOKEN')
-TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
-
-REQUEST_URL = 'https://practicum.yandex.ru/api/user_api/homework_statuses/'
-AUTH_HEADER = {'Authorization': f'OAuth {PRACTICUM_TOKEN}'}
-REQUEST_TIMEOUT = 10
-POLL_INTERVAL = 600  # пауза между опросами API, секунд
-
-VERDICTS = {
-    'approved': 'Работа проверена: ревьюеру всё понравилось. Ура!',
-    'reviewing': 'Работа взята на проверку ревьюером.',
-    'rejected': 'Работа проверена: у ревьюера есть замечания.',
-}
-
-LOG_FORMAT = '%(asctime)s - %(levelname)s - %(funcName)s - %(message)s'
+# фразы в письме → что показать человеку
+VERDICTS = [
+    ("критических замечаний нет", "✅ Принято — критических замечаний нет"),
+    ("кое-что нужно поправить", "🔧 Вернули на доработку — нужно поправить"),
+    ("работа принята", "✅ Работа принята"),
+    ("работа не принята", "❌ Работа не принята"),
+    ("вернули на доработку", "🔧 Вернули на доработку"),
+]
 
 
-def setup_logging():
-    """Выводит логи в консоль и дублирует их в ротирующийся файл."""
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format=LOG_FORMAT,
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            RotatingFileHandler(
-                'program.log',
-                mode='w',
-                maxBytes=5_000_000,
-                backupCount=5,
-                encoding='utf-8',
-            ),
-        ],
-    )
-
-
-def is_environment_ready():
-    """Возвращает True, если все обязательные переменные окружения заданы."""
-    required = {
-        'PRACTICUM_TOKEN': PRACTICUM_TOKEN,
-        'TELEGRAM_TOKEN': TELEGRAM_TOKEN,
-        'TELEGRAM_CHAT_ID': TELEGRAM_CHAT_ID,
-    }
-    absent = [
-        key
-        for key, value in required.items()
-        if value is None or not str(value).strip()
-    ]
-    if absent:
-        logging.critical(
-            'Не заданы переменные окружения: %s. Работа остановлена.',
-            ', '.join(absent),
-        )
-    return not absent
-
-
-def fetch_statuses(checkpoint):
-    """Запрашивает у API домашки, изменившиеся после момента checkpoint."""
+def log(msg: str) -> None:
+    line = time.strftime("[%d.%m %H:%M:%S] ") + msg
+    print(line, flush=True)
     try:
-        api_response = requests.get(
-            REQUEST_URL,
-            headers=AUTH_HEADER,
-            params={'from_date': checkpoint},
-            timeout=REQUEST_TIMEOUT,
-        )
-    except requests.RequestException as error:
-        raise exceptions.RequestError(
-            f'Не удалось соединиться с {REQUEST_URL}: {error}'
-        ) from error
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
-    if api_response.status_code != HTTPStatus.OK:
-        raise exceptions.RequestError(
-            f'API вернул неожиданный статус: {api_response.status_code}'
-        )
 
+def load_json(path: Path, default):
     try:
-        return api_response.json()
-    except ValueError as error:
-        raise exceptions.RequestError(
-            f'Ответ API не удалось разобрать как JSON: {error}'
-        ) from error
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
 
 
-def extract_homeworks(payload):
-    """Достаёт из ответа API список работ и проверяет его структуру."""
-    if not isinstance(payload, dict):
-        raise TypeError('Ожидался словарь в ответе API, получено другое.')
-
-    if 'homeworks' not in payload:
-        raise KeyError('В ответе API нет ключа homeworks.')
-
-    if not isinstance(payload['homeworks'], list):
-        raise TypeError('Значение homeworks должно быть списком.')
-
-    return payload['homeworks']
+def save_json(path: Path, data) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
 
 
-def describe_homework(homework):
-    """Формирует текст уведомления по одной работе."""
-    for field in ('homework_name', 'status'):
-        if field not in homework:
-            raise KeyError(f'В карточке работы нет ключа {field}.')
-
-    title, state = homework['homework_name'], homework['status']
-    if state not in VERDICTS:
-        raise ValueError(f'Неизвестный статус работы: {state}')
-
-    return f'"{title}": {VERDICTS[state]}'
+def telegram_api(token: str, method: str, params: dict | None = None,
+                 timeout: int = 30):
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
 
 
-def push_message(bot, text):
-    """Пытается отправить сообщение и сообщает, удалась ли попытка."""
+def telegram_send(token: str, chat_id: int, text: str) -> None:
+    telegram_api(token, "sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": "true",
+    })
+
+
+def decode_header_value(raw) -> str:
+    out = []
+    for part, enc in decode_header(raw or ""):
+        out.append(part.decode(enc or "utf-8", errors="replace")
+                   if isinstance(part, bytes) else part)
+    return "".join(out).strip()
+
+
+def mail_text(msg) -> str:
+    import html as html_lib
+    chunks = []
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    for p in parts:
+        ct = p.get_content_type()
+        if ct not in ("text/plain", "text/html"):
+            continue
+        try:
+            payload = p.get_payload(decode=True) or b""
+            s = payload.decode(p.get_content_charset() or "utf-8",
+                               errors="replace")
+        except Exception:  # noqa: BLE001
+            continue
+        if ct == "text/html":
+            s = re.sub(r"<(style|script).*?</\1>", " ", s, flags=re.S | re.I)
+        chunks.append(s)
+    text = "\n".join(chunks)
+    text = html_lib.unescape(text)              # &#847;, &zwnj;, &nbsp;…
+    text = re.sub(r"<[^>]+>", " ", text)        # html-теги
+    for ch in "\u00a0\u200b\u200c\u200d\u2060\ufeff\u00ad":
+        text = text.replace(ch, " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def fmt_date(msg) -> str:
+    raw = msg.get("Date", "")
+    return raw.split("(")[0].strip() if raw else ""
+
+
+def build_message(msg) -> str:
+    verdict = ""
+    low = mail_text(msg).lower()
+    for key, label in VERDICTS:
+        if key in low:
+            verdict = label
+            break
+    subject = decode_header_value(msg.get("Subject"))
+    lines = ["📬 Яндекс Практикум"]
+    if verdict:
+        lines.append(verdict)
+    lines.append(f"Тема письма: {subject or '(без темы)'}")
+    if fmt_date(msg):
+        lines.append(f"Дата: {fmt_date(msg)}")
+    return "\n".join(lines)
+
+
+def check_mail(cfg, seen: set) -> list[str]:
+    """Возвращает список готовых сообщений по новым письмам."""
+    box = imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg["imap_port"]))
+    box.login(cfg["email"], cfg["app_password"])
+    box.select("INBOX")
+
+    typ, data = box.uid("search", None, f'FROM "{cfg["sender"]}"')
+    uids = (data[0].split() if typ == "OK" else [])
+    messages = []
+    for uid in uids:
+        uid_s = uid.decode()
+        if uid_s in seen:
+            continue
+        typ, d = box.uid("fetch", uid, "(BODY.PEEK[])")
+        if typ != "OK" or not d or not d[0]:
+            continue
+        msg = email.message_from_bytes(d[0][1])
+        subject = decode_header_value(msg.get("Subject")).lower()
+        if cfg.get("only_reviews", True) and REVIEW_MARK not in subject:
+            continue
+        messages.append((uid_s, build_message(msg)))
+    box.logout()
+    return messages
+
+
+def wait_for_start(cfg) -> int | None:
+    """Смотрит обновления бота и ищет команду /start."""
     try:
-        bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
-    except exceptions.BotError as error:
-        logging.error('Telegram не принял сообщение: %s', error)
-        return False
-    logging.debug('Уведомление доставлено: %s', text)
-    return True
+        answer = telegram_api(cfg["token"], "getUpdates",
+                              {"timeout": 0, "allowed_updates": "message"})
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠ Telegram недоступен: {e}")
+        return None
+    for update in reversed(answer.get("result", [])):
+        msg = update.get("message") or {}
+        text = (msg.get("text") or "").strip().lower()
+        if text.startswith("/start"):
+            return msg["chat"]["id"]
+    return None
 
 
-def run_polling(bot):
-    """Бесконечный цикл: опрос API, разбор статусов, отправка уведомлений."""
-    checkpoint = int(time.time())
-    last_sent = ''
+def main() -> int:
+    cfg = load_json(CONFIG_PATH, None)
+    if not cfg or "token" not in cfg:
+        print("Нет config.json с токеном рядом с bot.py")
+        return 1
+
+    state = load_json(STATE_PATH, {"seen": [], "chat_id": None})
+    seen: set = set(state.get("seen", []))
+    chat_id = state.get("chat_id")
+
+    # проверка токена: бот сразу говорит, жив ли он
+    try:
+        me = telegram_api(cfg["token"], "getMe")["result"]
+        log(f"🤖 Бот подключён: @{me.get('username')}")
+    except Exception as e:  # noqa: BLE001
+        log(f"❌ Токен бота не работает: {e}")
+        return 1
+
+    # первый запуск: старые письма не шлём, только запоминаем
+    if not seen:
+        try:
+            for uid_s, _ in check_mail(cfg, set()):
+                seen.add(uid_s)
+            save_json(STATE_PATH, {"seen": sorted(seen),
+                                   "chat_id": chat_id})
+            log(f"Первый запуск: отметил {len(seen)} писем как старые, "
+                "уведомления будут только за новые")
+        except Exception as e:  # noqa: BLE001
+            log(f"⚠ Почта пока не открылась: {e}")
 
     while True:
+        if chat_id is None:
+            chat_id = wait_for_start(cfg)
+            if chat_id is None:
+                print("⏳ Открой чат с ботом в Telegram и нажми /start",
+                      flush=True)
+                time.sleep(START_WAIT_SECONDS)
+                continue
+            state = {"seen": sorted(seen), "chat_id": chat_id}
+            save_json(STATE_PATH, state)
+            telegram_send(cfg["token"], chat_id,
+                          "🔔 Бот включён. Буду присылать сообщения, "
+                          "когда Практикум проверит твою работу.")
+            log(f"Подключился к чату {chat_id}")
+
         try:
-            payload = fetch_statuses(checkpoint)
-            homeworks = extract_homeworks(payload)
+            for uid_s, text in check_mail(cfg, seen):
+                telegram_send(cfg["token"], chat_id, text)
+                seen.add(uid_s)
+                save_json(STATE_PATH, {"seen": sorted(seen),
+                                       "chat_id": chat_id})
+                log(f"отправил письмо {uid_s}: "
+                    f"{text.splitlines()[1] if len(text.splitlines()) > 1 else ''}")
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log(f"⚠ ошибка проверки почты: {e}")
 
-            if not homeworks:
-                logging.debug('Новых статусов пока нет.')
-            else:
-                push_message(bot, describe_homework(homeworks[0]))
-
-            checkpoint = payload.get('current_date', checkpoint)
-            last_sent = ''
-
-        except exceptions.BotError as error:
-            logging.error('Ошибка обращения к API: %s', error)
-        except (TypeError, KeyError, ValueError) as error:
-            logging.error('Некорректные данные от API: %s', error)
-        except Exception as error:  # страховка от непредвиденного сбоя
-            logging.exception('Незапланированная ошибка: %s', error)
-        else:
-            continue
-
-        alert = f'Сбой в работе программы: {error}'
-        if alert != last_sent and push_message(bot, alert):
-            last_sent = alert
-
-        time.sleep(POLL_INTERVAL)
+        time.sleep(int(cfg.get("poll_seconds", POLL_SECONDS)))
 
 
-def main():
-    """Точка входа: проверка окружения, запуск бота и цикла опроса."""
-    if not is_environment_ready():
-        sys.exit('Завершение: отсутствуют обязательные переменные окружения.')
-
-    setup_logging()
-    logging.info('Бот запущен, интервал опроса — %s секунд.', POLL_INTERVAL)
-
-    bot = telebot.TeleBot(token=TELEGRAM_TOKEN, parse_mode=None)
-    run_polling(bot)
-
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nОстановлено.")
+        sys.exit(0)
