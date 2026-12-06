@@ -149,7 +149,7 @@ def build_message(msg) -> str:
     return "\n".join(lines)
 
 
-def check_mail(cfg, seen: set) -> list[str]:
+def check_mail(cfg, seen: set) -> list:
     """Возвращает список готовых сообщений по новым письмам."""
     box = imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg["imap_port"]))
     box.login(cfg["email"], cfg["app_password"])
@@ -174,7 +174,7 @@ def check_mail(cfg, seen: set) -> list[str]:
     return messages
 
 
-def wait_for_start(cfg) -> int | None:
+def wait_for_start(cfg):
     """Смотрит обновления бота и ищет команду /start."""
     try:
         answer = telegram_api(cfg["token"], "getUpdates",
@@ -199,7 +199,7 @@ def remember_old_letters(cfg, seen: set) -> None:
         "уведомления будут только за новые")
 
 
-def connect_to_chat(cfg, seen: set) -> int | None:
+def connect_to_chat(cfg, seen: set):
     """Ждёт /start от пользователя и подключается к его чату."""
     chat_id = wait_for_start(cfg)
     if chat_id is None:
@@ -225,32 +225,36 @@ def send_new_letters(cfg, seen: set, chat_id: int) -> None:
         log(f"отправил письмо {uid_s}: {verdict}")
 
 
-def main() -> int:
-    """Запускает цикл проверки почты и отправки уведомлений."""
+def load_config():
+    """Читает config.json и подсказывает, если файла с токеном нет."""
     cfg = load_json(CONFIG_PATH, None)
     if not cfg or "token" not in cfg:
         print("Нет config.json с токеном рядом с bot.py")
-        return 1
+        return None
+    return cfg
 
-    state = load_json(STATE_PATH, {"seen": [], "chat_id": None})
-    seen: set = set(state.get("seen", []))
-    chat_id = state.get("chat_id")
 
-    # проверка токена: бот сразу говорит, жив ли он
+def token_ok(cfg) -> bool:
+    """Проверяет токен бота через getMe и пишет результат в лог."""
     try:
         me = telegram_api(cfg["token"], "getMe")["result"]
         log(f"🤖 Бот подключён: @{me.get('username')}")
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"❌ Токен бота не работает: {e}")
-        return 1
+        return False
 
-    # первый запуск: старые письма не шлём, только запоминаем
-    if not seen:
-        try:
-            remember_old_letters(cfg, seen)
-        except Exception as e:  # noqa: BLE001
-            log(f"⚠ Почта пока не открылась: {e}")
 
+def first_run(cfg, seen: set) -> None:
+    """При первом запуске отмечает старые письма, не отправляя их."""
+    try:
+        remember_old_letters(cfg, seen)
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠ Почта пока не открылась: {e}")
+
+
+def run_loop(cfg, seen: set, chat_id) -> None:
+    """Крутит основной цикл: ждёт /start и шлёт новые письма."""
     while True:
         if chat_id is None:
             chat_id = connect_to_chat(cfg, seen)
@@ -262,8 +266,27 @@ def main() -> int:
             raise
         except Exception as e:  # noqa: BLE001
             log(f"⚠ ошибка проверки почты: {e}")
-
         time.sleep(int(cfg.get("poll_seconds", POLL_SECONDS)))
+
+
+def main() -> int:
+    """Проверяет настройки и запускает бесконечный цикл бота."""
+    cfg = load_config()
+    if cfg is None:
+        return 1
+
+    state = load_json(STATE_PATH, {"seen": [], "chat_id": None})
+    seen: set = set(state.get("seen", []))
+    chat_id = state.get("chat_id")
+
+    if not token_ok(cfg):
+        return 1
+
+    if not seen:
+        first_run(cfg, seen)
+
+    run_loop(cfg, seen, chat_id)
+    return 0
 
 
 if __name__ == "__main__":
