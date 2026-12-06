@@ -23,9 +23,7 @@ HEADERS = {"Authorization": f"OAuth {PRACTICUM_TOKEN}"}
 VERDICTS = {
     "approved": "Работа проверена: ревьюеру всё понравилось. Ура!",
     "reviewing": "Работа взята на проверку ревьюером.",
-    "rejected": (
-        "Работа проверена: в ней нашлись ошибки."
-    ),
+    "rejected": "Работа проверена: в ней нашлись ошибки.",
 }
 
 logging.basicConfig(
@@ -36,6 +34,12 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 handler = logging.StreamHandler(stream=sys.stdout)
 logger.addHandler(handler)
+
+MISSING_TOKENS = (
+    ("TELEGRAM_TOKEN", "TELEGRAM_TOKEN"),
+    ("PRACTICUM_TOKEN", "PRACTICUM_TOKEN"),
+    ("TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID"),
+)
 
 
 def get_api_answer(current_timestamp):
@@ -92,45 +96,60 @@ def send_message(bot, message):
         return False
 
 
+def check_tokens():
+    """Проверяет доступность переменных окружения с токенами.
+
+    Если хотя бы один токен не задан, завершает программу.
+    """
+    missing = [
+        name for env_name, name in MISSING_TOKENS if not globals()[env_name]
+    ]
+    for name in missing:
+        logger.critical(f"Отсутствует {name}, программа прервана")
+    if missing:
+        sys.exit(f"Отсутствует {missing[0]}")
+
+
+def process_response(bot, current_timestamp, last_message):
+    """Выполняет один запрос к API и обрабатывает его результат.
+
+    Возвращает пару (current_timestamp, last_message) после обработки.
+    """
+    try:
+        response = get_api_answer(current_timestamp)
+        homeworks = check_response(response)
+        if not homeworks:
+            logger.debug("Новые статусы в ответе API отсутствуют")
+        for homework in homeworks:
+            message = parse_status(homework)
+            if send_message(bot, message):
+                last_message = message
+                current_timestamp = int(time.time())
+            else:
+                time.sleep(RETRY_PERIOD)
+    except Exception as error:
+        message = f"Сбой в работе программы: {error}"
+        logger.error(message, exc_info=True)
+        if message != last_message:
+            send_message(bot, message)
+            last_message = message
+    finally:
+        time.sleep(RETRY_PERIOD)
+    return current_timestamp, last_message
+
+
 def main():
     """Основная логика работы бота."""
-    if not TELEGRAM_TOKEN:
-        logger.critical("Отсутствует TELEGRAM_TOKEN, программа прервана")
-        sys.exit("Отсутствует TELEGRAM_TOKEN")
-    if not PRACTICUM_TOKEN:
-        logger.critical("Отсутствует PRACTICUM_TOKEN, программа прервана")
-        sys.exit("Отсутствует PRACTICUM_TOKEN")
-    if not TELEGRAM_CHAT_ID:
-        logger.critical("Отсутствует TELEGRAM_CHAT_ID, программа прервана")
-        sys.exit("Отсутствует TELEGRAM_CHAT_ID")
-
+    check_tokens()
     bot = telegram.Bot(token=TELEGRAM_TOKEN)
     current_timestamp = int(time.time())
     last_message = ""
 
     while True:
-        try:
-            response = get_api_answer(current_timestamp)
-            homeworks = check_response(response)
-            if not homeworks:
-                logger.debug("Новые статусы в ответе API отсутствуют")
-            for homework in homeworks:
-                message = parse_status(homework)
-                if send_message(bot, message):
-                    last_message = message
-                    current_timestamp = int(time.time())
-                else:
-                    time.sleep(RETRY_PERIOD)
-        except Exception as error:
-            message = f"Сбой в работе программы: {error}"
-            logger.error(message, exc_info=True)
-            if message != last_message:
-                send_message(bot, message)
-                last_message = message
-        finally:
-            time.sleep(RETRY_PERIOD)
+        current_timestamp, last_message = process_response(
+            bot, current_timestamp, last_message
+        )
 
 
 if __name__ == "__main__":
     main()
-
