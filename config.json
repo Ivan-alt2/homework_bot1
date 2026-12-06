@@ -1,0 +1,10 @@
+{
+  "imap_host": "imap.yandex.ru",
+  "imap_port": 993,
+  "email": "tatyana.bori5@yandex.ru",
+  "app_password": "esmecwtcwygfitob",
+  "sender": "practicum.yandex.ru",
+  "token": "9224240020:AAGhqPEriHiB-nkfhqJNUONF_gofcKk5AIM",
+  "poll_seconds": 90,
+  "only_reviews": true
+}
