@@ -16,7 +16,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 RETRY_PERIOD = 600
-RETRY_TIME = RETRY_PERIOD
 ENDPOINT = "https://practicum.yandex.ru/api/user_api/homework_statuses/"
 HEADERS = {"Authorization": f"OAuth {PRACTICUM_TOKEN}"}
 
@@ -34,6 +33,8 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 handler = logging.StreamHandler(stream=sys.stdout)
 logger.addHandler(handler)
+
+NOTHING_NEW = "Ничего нового не произошло"
 
 
 def get_api_answer(current_timestamp):
@@ -80,9 +81,8 @@ def parse_status(homework):
 
 def send_message(bot, message):
     """Отправляет сообщение в чат Telegram, ошибку пишет в лог."""
-    chat_id = os.getenv("TELEGRAM_CHAT_ID") or TELEGRAM_CHAT_ID
     try:
-        bot.send_message(chat_id, message)
+        bot.send_message(TELEGRAM_CHAT_ID, message)
         logger.debug(f"Успешно отправлено сообщение: {message}")
         return True
     except telegram.error.TelegramError as error:
@@ -91,12 +91,11 @@ def send_message(bot, message):
 
 
 def check_tokens():
-    """Проверяет наличие обязательных переменных окружения с токенами."""
-    names = ("PRACTICUM_TOKEN", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID")
-    missing = [n for n in names if not (os.getenv(n) or globals()[n])]
-    for name in missing:
-        logger.critical(f"Отсутствует {name}, программа прервана")
-    return not missing
+    """Проверяет доступность обязательных переменных окружения."""
+    if all([PRACTICUM_TOKEN, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID]):
+        return True
+    logger.critical("Отсутствуют обязательные переменные окружения")
+    return False
 
 
 def main():
@@ -104,7 +103,7 @@ def main():
     if not check_tokens():
         sys.exit("Отсутствуют обязательные переменные окружения")
 
-    bot = telegram.Bot(token=os.getenv("TELEGRAM_TOKEN") or TELEGRAM_TOKEN)
+    bot = telegram.Bot(token=TELEGRAM_TOKEN)
     current_timestamp = int(time.time())
     last_message = ""
 
@@ -112,20 +111,23 @@ def main():
         try:
             response = get_api_answer(current_timestamp)
             homeworks = check_response(response)
-            if not homeworks:
-                logger.debug("Новые статусы в ответе API отсутствуют")
-            for homework in homeworks:
-                message = parse_status(homework)
-                if send_message(bot, message):
-                    last_message = message
-                    current_timestamp = int(time.time())
+            if homeworks:
+                message = parse_status(homeworks[0])
+            else:
+                message = NOTHING_NEW
+            if message != last_message:
+                send_message(bot, message)
+                last_message = message
+            else:
+                logger.info(message)
         except Exception as error:
             message = f"Сбой в работе программы: {error}"
             logger.error(message, exc_info=True)
             if message != last_message:
                 send_message(bot, message)
                 last_message = message
-        time.sleep(RETRY_PERIOD)
+        finally:
+            time.sleep(RETRY_PERIOD)
 
 
 if __name__ == "__main__":
