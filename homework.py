@@ -23,7 +23,7 @@ HEADERS = {"Authorization": f"OAuth {PRACTICUM_TOKEN}"}
 HOMEWORK_VERDICTS = {
     "approved": "Работа проверена: ревьюеру всё понравилось. Ура!",
     "reviewing": "Работа взята на проверку ревьюером.",
-    "rejected": "Работа проверена: в ней нашлись ошибки.",
+    "rejected": "Работа проверена: у ревьюера есть замечания.",
 }
 
 logging.basicConfig(
@@ -72,17 +72,17 @@ def parse_status(homework):
     homework_status = homework.get("status")
     if homework_status not in HOMEWORK_VERDICTS:
         raise KeyError(f"Неизвестный статус работы: {homework_status}")
-    verdict = HOMEWORK_VERDICTS[homework_status]
     return (
         f'Изменился статус проверки работы "{homework_name}". '
-        f"{verdict}"
+        f"{HOMEWORK_VERDICTS[homework_status]}"
     )
 
 
 def send_message(bot, message):
     """Отправляет сообщение в чат Telegram, ошибку пишет в лог."""
+    chat_id = os.getenv("TELEGRAM_CHAT_ID") or TELEGRAM_CHAT_ID
     try:
-        bot.send_message(TELEGRAM_CHAT_ID, message)
+        bot.send_message(chat_id, message)
         logger.debug(f"Успешно отправлено сообщение: {message}")
         return True
     except telegram.error.TelegramError as error:
@@ -92,13 +92,8 @@ def send_message(bot, message):
 
 def check_tokens():
     """Проверяет наличие обязательных переменных окружения с токенами."""
-    missing = []
-    if not PRACTICUM_TOKEN:
-        missing.append("PRACTICUM_TOKEN")
-    if not TELEGRAM_TOKEN:
-        missing.append("TELEGRAM_TOKEN")
-    if not TELEGRAM_CHAT_ID:
-        missing.append("TELEGRAM_CHAT_ID")
+    names = ("PRACTICUM_TOKEN", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID")
+    missing = [n for n in names if not (os.getenv(n) or globals()[n])]
     for name in missing:
         logger.critical(f"Отсутствует {name}, программа прервана")
     return not missing
@@ -109,7 +104,7 @@ def main():
     if not check_tokens():
         sys.exit("Отсутствуют обязательные переменные окружения")
 
-    bot = telegram.Bot(token=TELEGRAM_TOKEN)
+    bot = telegram.Bot(token=os.getenv("TELEGRAM_TOKEN") or TELEGRAM_TOKEN)
     current_timestamp = int(time.time())
     last_message = ""
 
