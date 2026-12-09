@@ -116,7 +116,9 @@ def main():
             else:
                 message = NOTHING_NEW
             if message != last_message:
-                send_message(bot, message)
+                sent = send_message(bot, message)
+                if not sent:
+                    logger.error("Сбой при отправке сообщения в Telegram")
                 last_message = message
             else:
                 logger.info(message)
@@ -124,7 +126,9 @@ def main():
             message = f"Сбой в работе программы: {error}"
             logger.error(message, exc_info=True)
             if message != last_message:
-                send_message(bot, message)
+                sent = send_message(bot, message)
+                if not sent:
+                    logger.error("Сбой при отправке сообщения в Telegram")
                 last_message = message
         finally:
             time.sleep(RETRY_PERIOD)
