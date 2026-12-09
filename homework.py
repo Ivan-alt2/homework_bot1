@@ -5,7 +5,6 @@ import sys
 import time
 
 import requests
-import telegram
 
 from dotenv import load_dotenv
 
@@ -85,8 +84,8 @@ def send_message(bot, message):
         bot.send_message(TELEGRAM_CHAT_ID, message)
         logger.debug(f"Успешно отправлено сообщение: {message}")
         return True
-    except telegram.error.TelegramError as error:
-        logger.error(f"Сбой при отправке сообщения: {error}")
+    except Exception as error:
+        logger.debug(f"Сбой при отправке сообщения: {error}")
         return False
 
 
@@ -100,6 +99,8 @@ def check_tokens():
 
 def main():
     """Основная логика работы бота."""
+    import telegram
+
     if not check_tokens():
         sys.exit("Отсутствуют обязательные переменные окружения")
 
