@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from http import HTTPStatus
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import requests
 import telebot
@@ -35,6 +35,8 @@ HOMEWORK_VERDICTS = {
     "reviewing": "Работа взята на проверку ревьюером.",
     "rejected": "Работа проверена: у ревьюера есть замечания.",
 }
+
+NO_CHANGES_MESSAGE = "Об отсутствии изменений."
 
 
 def check_tokens() -> bool:
@@ -153,9 +155,7 @@ def send_message(bot: telebot.TeleBot, message: str) -> bool:
         telebot.apihelper.ApiTelegramException,
         requests.RequestException,
     ) as error:
-        logging.error(
-            "Не удалось отправить сообщение в Telegram: %s", error
-        )
+        logging.error("Не удалось отправить сообщение в Telegram: %s", error)
         return False
     else:
         logging.debug(
@@ -166,14 +166,43 @@ def send_message(bot: telebot.TeleBot, message: str) -> bool:
         return True
 
 
+def process_results(
+    bot: telebot.TeleBot,
+    api_answer: Dict[str, Any],
+    last_sent_message: str,
+    last_timestamp: int,
+) -> Tuple[str, int]:
+    """Обрабатывает ответ API: отправляет статус и обновляет метку времени.
+
+    Возвращает последнее отправленное сообщение и метку времени.
+    Оба значения меняются только после успешной отправки.
+    """
+    homeworks = api_answer["homeworks"]
+
+    if homeworks:
+        message = parse_status(homeworks[0])
+    else:
+        message = NO_CHANGES_MESSAGE
+
+    if message == last_sent_message:
+        return last_sent_message, last_timestamp
+
+    if not send_message(bot, message):
+        return last_sent_message, last_timestamp
+
+    new_timestamp = api_answer.get("current_date", last_timestamp)
+    if isinstance(new_timestamp, int):
+        last_timestamp = max(last_timestamp, new_timestamp)
+
+    return message, last_timestamp
+
+
 def main():
     """Основная логика работы бота."""
     if not check_tokens():
-        logging.critical("Критическая ошибка конфигурации. Остановка работы.")
         sys.exit("Отсутствуют обязательные переменные окружения.")
 
     bot = telebot.TeleBot(token=TELEGRAM_TOKEN)
-
     logging.info("Бот запущен. Начинаем периодическую проверку статусов.")
 
     last_timestamp = int(time.time())
@@ -182,32 +211,19 @@ def main():
     while True:
         try:
             api_answer = get_api_answer(last_timestamp)
-            homeworks = check_response(api_answer)
-
-            if homeworks:
-                current_message = parse_status(homeworks[0])
-            else:
-                current_message = "Об отсутствии изменений."
-
-            if current_message != last_sent_message:
-                if send_message(bot, current_message):
-                    last_sent_message = current_message
-                    current_date = api_answer.get(
-                        "current_date", last_timestamp
-                    )
-                    if (
-                        isinstance(current_date, int)
-                        and current_date > last_timestamp
-                    ):
-                        last_timestamp = current_date
-
+            check_response(api_answer)
+            last_sent_message, last_timestamp = process_results(
+                bot,
+                api_answer,
+                last_sent_message,
+                last_timestamp,
+            )
         except Exception as error:
             logging.exception("Сбой в работе программы: %s", error)
             error_message = f"Сбой в работе программы: {error}"
             if error_message != last_sent_message:
-                if send_message(bot, error_message):
-                    last_sent_message = error_message
-
+                send_message(bot, error_message)
+                last_sent_message = error_message
         finally:
             time.sleep(RETRY_PERIOD)
 
